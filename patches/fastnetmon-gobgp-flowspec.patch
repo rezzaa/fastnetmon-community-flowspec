@@ -1,0 +1,405 @@
+diff --git a/src/fastnetmon_configuration_scheme.hpp b/src/fastnetmon_configuration_scheme.hpp
+--- a/src/fastnetmon_configuration_scheme.hpp
++++ b/src/fastnetmon_configuration_scheme.hpp
+@@ -24,6 +24,11 @@ class fastnetmon_configuration_t {
+     // IPv4
+     bool gobgp_announce_host{ false };
+     bool gobgp_announce_whole_subnet{ false };
++
++    // Optional IPv4 FlowSpec mitigation instead of IPv4 unicast announcements
++    bool gobgp_flow_spec_announces{ false };
++    std::string gobgp_flow_spec_action{ "discard" };
++    unsigned int gobgp_flow_spec_rate_limit{ 0 }; // bytes per second
+ 	
+     std::string gobgp_community_host{ "65001:668" };
+     std::string gobgp_community_subnet{ "65001:667" };
+diff --git a/src/bgp_protocol_flow_spec.hpp b/src/bgp_protocol_flow_spec.hpp
+--- a/src/bgp_protocol_flow_spec.hpp
++++ b/src/bgp_protocol_flow_spec.hpp
+@@ -430,5 +430,7 @@ static_assert(sizeof(bgp_flow_spec_operator_byte_t) == 1, "Bad size for bgp_flow
+ 
+ std::vector<dynamic_binary_buffer_t> build_attributes_for_flowspec_announce(flow_spec_rule_t flow_spec_rule);
++bool encode_bgp_flow_spec_action_as_extended_attribute(const bgp_flow_spec_action_t& bgp_flow_spec_action,
++                                                       dynamic_binary_buffer_t& extended_attributes_as_binary_array);
+ bool encode_bgp_flow_spec_elements_into_bgp_mp_attribute(const flow_spec_rule_t& flow_spec_rule,
+                                                          dynamic_binary_buffer_t& bgp_mp_ext_flow_spec_header_as_binary_array,
+                                                          bool add_preamble);
+diff --git a/src/actions/gobgp_action.cpp b/src/actions/gobgp_action.cpp
+--- a/src/actions/gobgp_action.cpp
++++ b/src/actions/gobgp_action.cpp
+@@ -6,6 +6,7 @@
+ #include <grpc++/security/credentials.h>
+ 
+ #include "../bgp_protocol.hpp"
++#include "../bgp_protocol_flow_spec.hpp"
+ 
+ #include "../gobgp_client/gobgp_client.hpp"
+ 
+@@ -13,8 +14,13 @@
+ 
+ extern fastnetmon_configuration_t fastnetmon_global_configuration;
+ 
++static bgp_flow_spec_action_types_t gobgp_flow_spec_action_type = bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_DISCARD;
++static bool gobgp_flow_spec_configuration_valid = true;
++
+ void gobgp_action_init() {
+     logger << log4cpp::Priority::INFO << "GoBGP action module loaded";
++
++    gobgp_flow_spec_configuration_valid = true;
+ 
+     if (configuration_map.count("gobgp_next_hop")) {
+         fastnetmon_global_configuration.gobgp_next_hop = configuration_map["gobgp_next_hop"];
+@@ -75,10 +79,167 @@ void gobgp_action_init() {
+     if (configuration_map.count("gobgp_community_subnet_ipv6")) {
+         fastnetmon_global_configuration.gobgp_community_subnet_ipv6 = configuration_map["gobgp_community_subnet_ipv6"];
+     }
++
++    if (configuration_map.count("gobgp_flow_spec_announces")) {
++        fastnetmon_global_configuration.gobgp_flow_spec_announces =
++            configuration_map["gobgp_flow_spec_announces"] == "on";
++    }
++
++    if (configuration_map.count("gobgp_flow_spec_action")) {
++        fastnetmon_global_configuration.gobgp_flow_spec_action = configuration_map["gobgp_flow_spec_action"];
++    }
++
++    if (configuration_map.count("gobgp_flow_spec_rate_limit")) {
++        int rate_limit = convert_string_to_integer(configuration_map["gobgp_flow_spec_rate_limit"]);
++
++        if (rate_limit < 0) {
++            logger << log4cpp::Priority::ERROR << "gobgp_flow_spec_rate_limit must not be negative";
++            gobgp_flow_spec_configuration_valid = false;
++        } else {
++            fastnetmon_global_configuration.gobgp_flow_spec_rate_limit = static_cast<unsigned int>(rate_limit);
++        }
++    }
++
++    if (fastnetmon_global_configuration.gobgp_flow_spec_announces) {
++        if (!read_flow_spec_action_type_from_string(fastnetmon_global_configuration.gobgp_flow_spec_action,
++                                                    gobgp_flow_spec_action_type)) {
++            logger << log4cpp::Priority::ERROR << "Unknown gobgp_flow_spec_action: "
++                   << fastnetmon_global_configuration.gobgp_flow_spec_action;
++            gobgp_flow_spec_configuration_valid = false;
++        } else if (gobgp_flow_spec_action_type != bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_DISCARD &&
++                   gobgp_flow_spec_action_type != bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_RATE_LIMIT) {
++            logger << log4cpp::Priority::ERROR
++                   << "GoBGP automatic FlowSpec currently supports only discard and rate-limit actions";
++            gobgp_flow_spec_configuration_valid = false;
++        } else if (gobgp_flow_spec_action_type == bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_RATE_LIMIT &&
++                   fastnetmon_global_configuration.gobgp_flow_spec_rate_limit == 0) {
++            logger << log4cpp::Priority::ERROR
++                   << "gobgp_flow_spec_rate_limit must be greater than zero for rate-limit action";
++            gobgp_flow_spec_configuration_valid = false;
++        }
++
++        if (gobgp_flow_spec_configuration_valid) {
++            logger << log4cpp::Priority::INFO << "GoBGP IPv4 FlowSpec announcements enabled with action "
++                   << serialize_action_type(gobgp_flow_spec_action_type);
++            if (gobgp_flow_spec_action_type == bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_RATE_LIMIT) {
++                logger << log4cpp::Priority::INFO << "GoBGP FlowSpec rate limit: "
++                       << fastnetmon_global_configuration.gobgp_flow_spec_rate_limit << " bytes per second";
++            }
++            logger << log4cpp::Priority::WARN
++                   << "GoBGP FlowSpec mode replaces IPv4 unicast announcements; IPv6 continues to use unicast";
++        } else {
++            logger << log4cpp::Priority::ERROR
++                   << "GoBGP FlowSpec is enabled but its configuration is invalid; IPv4 FlowSpec actions will be skipped";
++        }
++    }
+ }
+ 
+ void gobgp_action_shutdown() {
+ }
++
++static bool send_gobgp_flow_spec_rule(GrpcClient& gobgp_client,
++                                      const flow_spec_rule_t& flow_spec_rule,
++                                      bool is_withdrawal) {
++    dynamic_binary_buffer_t binary_nlri;
++
++    // GoBGP's AddPath API expects the FlowSpec NLRI separately from path attributes.
++    // Passing add_preamble=false emits the length-prefixed NLRI without an MP_REACH header.
++    if (!encode_bgp_flow_spec_elements_into_bgp_mp_attribute(flow_spec_rule, binary_nlri, false)) {
++        logger << log4cpp::Priority::ERROR << "Could not encode GoBGP FlowSpec NLRI";
++        return false;
++    }
++
++    if (binary_nlri.get_used_size() == 0 || binary_nlri.get_pointer() == NULL) {
++        logger << log4cpp::Priority::ERROR << "GoBGP FlowSpec NLRI is empty";
++        return false;
++    }
++
++    bgp_attribute_origin origin_attribute;
++    origin_attribute.attribute_value = BGP_ORIGIN_IGP;
++
++    dynamic_binary_buffer_t origin_attribute_as_binary_array;
++    origin_attribute_as_binary_array.set_buffer_size_in_bytes(sizeof(origin_attribute));
++    origin_attribute_as_binary_array.append_data_as_object_ptr(&origin_attribute);
++
++    dynamic_binary_buffer_t action_attribute_as_binary_array;
++    if (!encode_bgp_flow_spec_action_as_extended_attribute(flow_spec_rule.get_action(),
++                                                            action_attribute_as_binary_array)) {
++        logger << log4cpp::Priority::ERROR << "Could not encode GoBGP FlowSpec action attribute";
++        return false;
++    }
++
++    std::vector<dynamic_binary_buffer_t> bgp_attributes;
++    bgp_attributes.push_back(origin_attribute_as_binary_array);
++    bgp_attributes.push_back(action_attribute_as_binary_array);
++
++    return gobgp_client.AnnounceCommonPrefix(binary_nlri, bgp_attributes, is_withdrawal, AFI_IP,
++                                             SAFI_FLOW_SPEC_UNICAST);
++}
++
++static bool gobgp_flow_spec_ban_manage_ipv4(GrpcClient& gobgp_client,
++                                            uint32_t client_ip,
++                                            bool is_withdrawal,
++                                            const attack_details_t& current_attack) {
++    if (current_attack.attack_protocol > 255) {
++        logger << log4cpp::Priority::ERROR << "Invalid IP protocol number for FlowSpec: "
++               << current_attack.attack_protocol;
++        return false;
++    }
++
++    bgp_flow_spec_action_t flow_spec_action;
++    flow_spec_action.set_type(gobgp_flow_spec_action_type);
++
++    if (gobgp_flow_spec_action_type == bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_RATE_LIMIT) {
++        flow_spec_action.set_rate_limit(fastnetmon_global_configuration.gobgp_flow_spec_rate_limit);
++    }
++
++    subnet_cidr_mask_t host_prefix(client_ip, 32);
++    std::vector<flow_spec_rule_t> flow_spec_rules;
++
++    auto add_host_rule = [&](bool match_source) {
++        flow_spec_rule_t flow_spec_rule;
++
++        if (match_source) {
++            flow_spec_rule.set_source_subnet_ipv4(host_prefix);
++        } else {
++            flow_spec_rule.set_destination_subnet_ipv4(host_prefix);
++        }
++
++        // A zero protocol means that no protocol-specific counter was available;
++        // in that case the prefix rule intentionally covers all IP protocols.
++        if (current_attack.attack_protocol != 0) {
++            flow_spec_rule.add_protocol(static_cast<ip_protocol_t>(current_attack.attack_protocol));
++        }
++
++        flow_spec_rule.set_action(flow_spec_action);
++        flow_spec_rules.push_back(flow_spec_rule);
++    };
++
++    if (current_attack.attack_direction == INCOMING) {
++        add_host_rule(false);
++    } else if (current_attack.attack_direction == OUTGOING) {
++        add_host_rule(true);
++    } else {
++        // For manual bans with no traffic direction, cover both traffic directions.
++        add_host_rule(false);
++        add_host_rule(true);
++    }
++
++    bool all_rules_succeeded = true;
++
++    for (const auto& flow_spec_rule : flow_spec_rules) {
++        if (!send_gobgp_flow_spec_rule(gobgp_client, flow_spec_rule, is_withdrawal)) {
++            all_rules_succeeded = false;
++        }
++    }
++
++    logger << (all_rules_succeeded ? log4cpp::Priority::INFO : log4cpp::Priority::ERROR)
++           << "GoBGP FlowSpec " << (is_withdrawal ? "withdrawal" : "announcement") << " for "
++           << convert_ip_as_uint_to_string(client_ip) << " using action "
++           << serialize_action_type(gobgp_flow_spec_action_type);
++
++    return all_rules_succeeded;
++}
+ 
+ void gobgp_ban_manage_ipv6(GrpcClient& gobgp_client,
+                            const subnet_ipv6_cidr_mask_t& client_ipv6,
+@@ -172,6 +308,21 @@ void gobgp_ban_manage_ipv4(GrpcClient& gobgp_client, uint32_t client_ip, bool is_
+     
+     // Previously we used same next hop for both subnet and host
+     uint32_t next_hop_as_integer_legacy = 0;
++
++    if (fastnetmon_global_configuration.gobgp_flow_spec_announces) {
++        if (!gobgp_flow_spec_configuration_valid) {
++            logger << log4cpp::Priority::ERROR
++                   << "Skipping IPv4 mitigation because GoBGP FlowSpec configuration is invalid";
++            return;
++        }
++
++        if (!gobgp_flow_spec_ban_manage_ipv4(gobgp_client, client_ip, is_withdrawal, current_attack)) {
++            logger << log4cpp::Priority::ERROR << "GoBGP FlowSpec operation failed for "
++                   << convert_ip_as_uint_to_string(client_ip);
++        }
++
++        return;
++    }
+ 
+     // Read next hop for host
+     if (fastnetmon_global_configuration.gobgp_next_hop_host_ipv4 != "") {
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -651,5 +651,6 @@ if (ENABLE_GOBGP_SUPPORT)
+     add_library(gobgp_client STATIC gobgp_client/gobgp_client.cpp)
+ 
+     add_library(gobgp_action STATIC actions/gobgp_action.cpp)
++    target_link_libraries(gobgp_action bgp_protocol_flow_spec)
+ 
+     # We use find_package for Windows as our approach for *nix platforms leads to bunch of linking errors
+@@ -1167,5 +1168,6 @@ if (BUILD_TESTS) 
+     add_executable(fastnetmon_tests fastnetmon_tests.cpp)
+     target_link_libraries(fastnetmon_tests fast_library)
++    target_link_libraries(fastnetmon_tests bgp_protocol_flow_spec)
+     target_link_libraries(fastnetmon_tests ${CMAKE_THREAD_LIBS_INIT})
+     target_link_libraries(fastnetmon_tests ${Boost_LIBRARIES})
+     target_link_libraries(fastnetmon_tests ${LOG4CPP_LIBRARY_PATH})
+diff --git a/src/fastnetmon.conf b/src/fastnetmon.conf
+--- a/src/fastnetmon.conf
++++ b/src/fastnetmon.conf
+@@ -262,6 +262,14 @@ gobgp_next_hop_subnet_ipv4 = 0.0.0.0
+ 
+ gobgp_announce_host = on
+ gobgp_announce_whole_subnet = off
++
++# Optional IPv4 FlowSpec mitigation. When enabled, this replaces IPv4 unicast
++# host/subnet announcements above. The GoBGP peer and upstream router must
++# negotiate and accept the IPv4 FlowSpec address family.
++gobgp_flow_spec_announces = off
++gobgp_flow_spec_action = discard
++# Used only with action=rate-limit; bytes per second and must be greater than zero.
++gobgp_flow_spec_rate_limit = 0
+ 
+ gobgp_community_host = 65001:666
+ gobgp_community_subnet = 65001:777
+
+diff --git a/src/fastnetmon_tests.cpp b/src/fastnetmon_tests.cpp
+--- a/src/fastnetmon_tests.cpp
++++ b/src/fastnetmon_tests.cpp
+@@ -1,6 +1,8 @@
+ #include <gtest/gtest.h>
+ #include <math.h>
++#include <cstring>
+ 
+ #include "fast_library.hpp"
++#include "bgp_protocol_flow_spec.hpp"
+ 
+ #include <fstream>
+@@ -94,2 +96,35 @@ TEST(serialize_attack_description, blank_attack) {
+                       "packets per second\nIncoming ip fragmented traffic: 0 mbps\nOutgoing ip fragmented traffic: 0 mbps\nIncoming ip fragmented pps: 0 packets per second\nOutgoing ip fragmented pps: 0 packets per second\nIncoming tcp traffic: 0 mbps\nOutgoing tcp traffic: 0 mbps\nIncoming tcp pps: 0 packets per second\nOutgoing tcp pps: 0 packets per second\nIncoming syn tcp traffic: 0 mbps\nOutgoing syn tcp traffic: 0 mbps\nIncoming syn tcp pps: 0 packets per second\nOutgoing syn tcp pps: 0 packets per second\nIncoming udp traffic: 0 mbps\nOutgoing udp traffic: 0 mbps\nIncoming udp pps: 0 packets per second\nOutgoing udp pps: 0 packets per second\nIncoming icmp traffic: 0 mbps\nOutgoing icmp traffic: 0 mbps\nIncoming icmp pps: 0 packets per second\nOutgoing icmp pps: 0 packets per second\n");
+ }
++
++TEST(gobgp_flowspec, encode_ipv4_destination_tcp_nlri) {
++    subnet_cidr_mask_t prefix;
++    ASSERT_TRUE(convert_subnet_from_string_to_binary_with_cidr_format_safe("203.0.113.7/32", prefix));
++
++    flow_spec_rule_t flow_spec_rule;
++    flow_spec_rule.set_destination_subnet_ipv4(prefix);
++    flow_spec_rule.add_protocol(ip_protocol_t::TCP);
++
++    dynamic_binary_buffer_t binary_nlri;
++    ASSERT_TRUE(encode_bgp_flow_spec_elements_into_bgp_mp_attribute(flow_spec_rule, binary_nlri, false));
++
++    // NLRI is length-prefixed, but contains no MP_REACH_NLRI attribute header.
++    const uint8_t expected[] = { 9, 1, 32, 203, 0, 113, 7, 3, 0x81, 6 };
++    ASSERT_EQ(sizeof(expected), binary_nlri.get_used_size());
++    EXPECT_EQ(0, std::memcmp(binary_nlri.get_pointer(), expected, sizeof(expected)));
++}
++
++TEST(gobgp_flowspec, encode_ipv4_source_udp_nlri) {
++    subnet_cidr_mask_t prefix;
++    ASSERT_TRUE(convert_subnet_from_string_to_binary_with_cidr_format_safe("203.0.113.7/32", prefix));
++
++    flow_spec_rule_t flow_spec_rule;
++    flow_spec_rule.set_source_subnet_ipv4(prefix);
++    flow_spec_rule.add_protocol(ip_protocol_t::UDP);
++
++    dynamic_binary_buffer_t binary_nlri;
++    ASSERT_TRUE(encode_bgp_flow_spec_elements_into_bgp_mp_attribute(flow_spec_rule, binary_nlri, false));
++
++    const uint8_t expected[] = { 9, 2, 32, 203, 0, 113, 7, 3, 0x81, 17 };
++    ASSERT_EQ(sizeof(expected), binary_nlri.get_used_size());
++    EXPECT_EQ(0, std::memcmp(binary_nlri.get_pointer(), expected, sizeof(expected)));
++}
+diff --git a/docs/gobgp_flowspec.md b/docs/gobgp_flowspec.md
+new file mode 100644
+--- /dev/null
++++ b/docs/gobgp_flowspec.md
+@@ -0,0 +1,74 @@
++# GoBGP IPv4 FlowSpec mitigation
++
++FastNetMon Community can use GoBGP to announce IPv4 FlowSpec rules for detected
++attacks. This initial integration reuses FastNetMon's existing FlowSpec NLRI and
++extended-community encoders and the existing GoBGP `AddPath` client.
++
++## Requirements
++
++- FastNetMon built with GoBGP support (`ENABLE_GOBGP_SUPPORT=ON`).
++- GoBGP's gRPC API reachable at `localhost:50051` (the current GoBGP client
++  endpoint used by FastNetMon).
++- The GoBGP neighbor and the upstream router must negotiate IPv4 FlowSpec
++  (`AFI IPv4`, `SAFI 133`) and accept the advertised FlowSpec routes.
++- The upstream router must have an explicit policy for FlowSpec routes from
++  FastNetMon. Do not accept untrusted FlowSpec routes from other peers.
++
++## Configuration
++
++In `fastnetmon.conf`:
++
++```ini
++gobgp = on
++
++# Use IPv4 FlowSpec instead of GoBGP IPv4 unicast host/subnet announcements.
++gobgp_flow_spec_announces = on
++
++# Supported actions: discard or rate-limit.
++gobgp_flow_spec_action = discard
++
++# Required only for rate-limit; value is bytes per second.
++# Example: 10485760 = 10 MiB/s.
++gobgp_flow_spec_rate_limit = 0
++```
++
++The feature is disabled by default. When enabled, the FlowSpec mode replaces
++the IPv4 unicast announcements controlled by `gobgp_announce_host` and
++`gobgp_announce_whole_subnet`. IPv6 continues to use the existing unicast
++announcement path.
++
++For rate limiting, set a non-zero byte-per-second value:
++
++```ini
++gobgp_flow_spec_action = rate-limit
++gobgp_flow_spec_rate_limit = 10485760
++```
++
++## Generated rules
++
++- Incoming attacks match the attacked host as the destination `/32`.
++- Outgoing attacks match the attacked host as the source `/32`.
++- The rule also matches the dominant IP protocol recorded by FastNetMon when
++  that protocol is known. If it is unknown, the rule matches all protocols.
++- A manual ban with no traffic direction produces separate source and
++  destination rules so both directions are covered.
++- The same NLRI is withdrawn when FastNetMon unbans the host.
++
++Discard is encoded as the FlowSpec traffic-rate extended community with a rate
++of zero. Rate-limit values are encoded in bytes per second, as required by the
++FlowSpec traffic-rate extended community.
++
++## Current limitations
++
++- Automatic FlowSpec announcements are IPv4-only. IPv6 attacks continue to use
++  the existing IPv6 unicast BGP announcement path.
++- Automatic rules currently match host prefix and IP protocol. Port-specific
++  rules are not generated because the current attack summary does not retain a
++  single reliable transport-port match.
++- The automatic mitigation path supports `discard` and `rate-limit`. Redirect,
++  DSCP marking, and the broader RFC 8955/8956 component set are not enabled by
++  this change.
++
++Test this in a controlled routing environment first. A FlowSpec route can
++affect traffic across the entire network where the upstream router installs
++it, not only the FastNetMon host.
+*** End Patch
